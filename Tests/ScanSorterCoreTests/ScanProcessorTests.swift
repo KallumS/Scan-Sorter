@@ -5,73 +5,123 @@ import ScanSorterCore
 import UniformTypeIdentifiers
 import XCTest
 
-final class ScanProcessorTests: XCTestCase {
+func cgImage(_ img: RGBAImage) -> CGImage {
+    let data = Data(img.pixels) as CFData
+    return CGImage(width: img.width, height: img.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                   bytesPerRow: img.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                   provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false,
+                   intent: .defaultIntent)!
+}
 
-    func cgImage(_ img: RGBAImage) -> CGImage {
-        let data = Data(img.pixels) as CFData
-        return CGImage(width: img.width, height: img.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: img.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                       provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false,
-                       intent: .defaultIntent)!
+/// The same scan as a 16-bit image (each 8-bit value spread over 16 bits).
+func cgImage16(_ img: RGBAImage) -> CGImage {
+    var px = [UInt16](repeating: 0, count: img.width * img.height * 4)
+    for i in 0..<px.count { px[i] = UInt16(img.pixels[i]) * 257 }
+    let data = px.withUnsafeBytes { Data($0) } as CFData
+    return CGImage(width: img.width, height: img.height, bitsPerComponent: 16, bitsPerPixel: 64,
+                   bytesPerRow: img.width * 8, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+                   provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false,
+                   intent: .defaultIntent)!
+}
+
+class ScanTestCase: XCTestCase {
+    var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    func testAnalyzeAndExportEndToEnd() throws {
-        // A "600 dpi" scan of three photos, larger than the analysis resolution.
-        let photos = [
-            FakePhoto(cx: 560, cy: 500, width: 840, height: 560, angleDegrees: 3, seed: 1),
-            FakePhoto(cx: 1480, cy: 840, width: 560, height: 840, angleDegrees: -6, seed: 2),
-            FakePhoto(cx: 1000, cy: 2100, width: 1200, height: 800, angleDegrees: 0, seed: 3),
-        ]
-        let scan = makeScan(width: 2000, height: 2800, background: (250, 250, 250), photos: photos)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
 
-        let scanURL = dir.appendingPathComponent("scan.png")
-        let dest = CGImageDestinationCreateWithURL(scanURL as CFURL, UTType.png.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(dest, cgImage(scan), [kCGImagePropertyDPIWidth: 600, kCGImagePropertyDPIHeight: 600] as CFDictionary)
+    /// A "600 dpi" scan of three photos, larger than the analysis resolution.
+    let photos = [
+        FakePhoto(cx: 560, cy: 500, width: 840, height: 560, angleDegrees: 3, seed: 1),
+        FakePhoto(cx: 1480, cy: 840, width: 560, height: 840, angleDegrees: -6, seed: 2),
+        FakePhoto(cx: 1000, cy: 2100, width: 1200, height: 800, angleDegrees: 0, seed: 3),
+    ]
+
+    lazy var scan = makeScan(width: 2000, height: 2800, background: (250, 250, 250), photos: photos)
+
+    func write(_ images: [CGImage], as type: UTType, name: String, dpi: Int = 600) -> URL {
+        let url = dir.appendingPathComponent(name)
+        let dest = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, images.count, nil)!
+        for img in images {
+            CGImageDestinationAddImage(dest, img, [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary)
+        }
         XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return url
+    }
 
-        var options = ProcessingOptions()
-        options.autoOrient = false
-        let analysis = try ScanProcessor.analyze(url: scanURL, options: options)
-        XCTAssertEqual(analysis.photos.count, 3)
+    var options: ProcessingOptions {
+        var o = ProcessingOptions()
+        o.autoOrient = false
+        return o
+    }
+
+    func exportAll(_ source: ScanSource, options: ProcessingOptions, prefix: String = "photo") throws -> [URL] {
+        let analysis = try ScanProcessor.analyze(source: source, options: options)
+        XCTAssertEqual(analysis.photos.count, 3, "photos found on \(source.displayName)")
+        let requests = analysis.photos.enumerated().map { i, p in
+            PhotoExportRequest(quad: p.quad, quarterTurns: i == 1 ? 1 : 0, baseName: "\(prefix)_\(i + 1)")
+        }
+        return try ScanProcessor.export(source: source, photos: requests, to: dir, options: options)
+    }
+
+    func props(_ url: URL) throws -> [CFString: Any] {
+        let src = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        return try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+    }
+
+    func checkSizes(_ urls: [URL], file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(urls.count, 3, file: file, line: line)
+        for (i, url) in urls.enumerated() {
+            let p = try props(url)
+            let w = try XCTUnwrap(p[kCGImagePropertyPixelWidth] as? Int, file: file, line: line)
+            let h = try XCTUnwrap(p[kCGImagePropertyPixelHeight] as? Int, file: file, line: line)
+            var (ew, eh) = (photos[i].width, photos[i].height)
+            if i == 1 { swap(&ew, &eh) } // turned a quarter
+            XCTAssertEqual(Double(w), ew, accuracy: ew * 0.03 + 4, "width of \(url.lastPathComponent)", file: file, line: line)
+            XCTAssertEqual(Double(h), eh, accuracy: eh * 0.03 + 4, "height of \(url.lastPathComponent)", file: file, line: line)
+        }
+    }
+}
+
+final class ScanProcessorTests: ScanTestCase {
+
+    func testAnalyzeAndExportEndToEnd() throws {
+        let url = write([cgImage(scan)], as: .png, name: "scan.png")
+        let source = try XCTUnwrap(ImageSupport.sources(for: url).first)
+        let analysis = try ScanProcessor.analyze(source: source, options: options)
         XCTAssertNotNil(analysis.thumbnail)
         XCTAssertTrue(analysis.photos.allSatisfy { $0.thumbnail != nil })
 
-        let requests = analysis.photos.enumerated().map { i, p in
-            PhotoExportRequest(quad: p.quad, quarterTurns: i == 1 ? 1 : 0, fileName: "photo_\(i + 1).jpg")
-        }
-        let written = try ScanProcessor.export(scanURL: scanURL, photos: requests, to: dir, options: options)
-        XCTAssertEqual(written.count, 3)
-
-        for (i, url) in written.enumerated() {
+        let written = try exportAll(source, options: options)
+        XCTAssertEqual(written.map(\.lastPathComponent), ["photo_1.jpg", "photo_2.jpg", "photo_3.jpg"])
+        try checkSizes(written)
+        for url in written {
             let src = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
             XCTAssertEqual(CGImageSourceGetType(src) as String?, UTType.jpeg.identifier)
-            let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
-            let w = try XCTUnwrap(props[kCGImagePropertyPixelWidth] as? Int)
-            let h = try XCTUnwrap(props[kCGImagePropertyPixelHeight] as? Int)
-            var (ew, eh) = (photos[i].width, photos[i].height)
-            if i == 1 { swap(&ew, &eh) } // turned a quarter
-            XCTAssertEqual(Double(w), ew, accuracy: ew * 0.03 + 4, "width of photo \(i + 1)")
-            XCTAssertEqual(Double(h), eh, accuracy: eh * 0.03 + 4, "height of photo \(i + 1)")
-            XCTAssertEqual((props[kCGImagePropertyDPIWidth] as? NSNumber)?.intValue, 600)
-
-            // No background left along the edges: the outermost rows/columns are photo, not white lid.
+            XCTAssertEqual((try props(url)[kCGImagePropertyDPIWidth] as? NSNumber)?.intValue, 600)
+            // No background left along the edges: the outermost rows and columns are photo, not lid.
             let img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
-            let edgeWhite = whiteFractionAlongEdges(img)
-            XCTAssertLessThan(edgeWhite, 0.02, "background showing along the edges of photo \(i + 1)")
+            XCTAssertLessThan(whiteFractionAlongEdges(img), 0.02, "background along the edges of \(url.lastPathComponent)")
         }
     }
 
-    /// Fraction of edge pixels that look like the white scanner lid (excluding the sky band).
+    /// Fraction of edge pixels that look like the white scanner lid (the sky band is darker).
     func whiteFractionAlongEdges(_ img: CGImage) -> Double {
         let w = img.width, h = img.height
         var px = [UInt8](repeating: 0, count: w * h * 4)
-        let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        px.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
         var white = 0, total = 0
         func check(_ x: Int, _ y: Int) {
             let i = (y * w + x) * 4
@@ -83,11 +133,23 @@ final class ScanProcessorTests: XCTestCase {
         return Double(white) / Double(total)
     }
 
-    func testRealPhotoOrientationIsHandledWithoutCrashing() throws {
-        // Vision may find nothing in synthetic content; it must still return a sane answer.
-        let scan = makeScan(width: 600, height: 400, background: (250, 250, 250), photos: [])
-        let guess = OrientationDetector.detect(cgImage(scan))
+    func testOrientationOnBlankImageIsSane() {
+        let blank = makeScan(width: 600, height: 400, background: (250, 250, 250), photos: [])
+        let guess = OrientationDetector.detect(cgImage(blank))
         XCTAssertTrue((0..<4).contains(guess.quarterTurns))
+    }
+
+    func testOldOrBrokenSettingsFallBackToDefaults() throws {
+        let json = #"{"detection": {"sensitivity": 7, "background": "purple"}, "format": "nonsense", "jpegQuality": 0.9}"#
+        let o = try JSONDecoder().decode(ProcessingOptions.self, from: Data(json.utf8))
+        XCTAssertEqual(o.detection.sensitivity, 1)          // clamped
+        XCTAssertEqual(o.detection.background, .auto)       // unknown -> default
+        XCTAssertEqual(o.detection.minimumPhotoSize, DetectionSettings().minimumPhotoSize)
+        XCTAssertEqual(o.format, .jpeg)                     // unknown -> default
+        XCTAssertEqual(o.jpegQuality, 0.9)
+        XCTAssertTrue(o.autoOrient)                         // missing -> default
+        let round = try JSONDecoder().decode(ProcessingOptions.self, from: JSONEncoder().encode(o))
+        XCTAssertEqual(round, o)
     }
 }
 #endif

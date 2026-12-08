@@ -51,6 +51,19 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
     public var analysisMaxDimension: Int = 1500
 
     public init() {}
+
+    /// Anything missing or unreadable in saved settings goes back to its default; numbers are kept in range.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func clamp(_ v: Double?, _ lo: Double, _ hi: Double, _ d: Double) -> Double { min(max(v ?? d, lo), hi) }
+        background = (try? c.decodeIfPresent(BackgroundMode.self, forKey: .background)) ?? background
+        sensitivity = clamp(try? c.decodeIfPresent(Double.self, forKey: .sensitivity), 0, 1, sensitivity)
+        minimumPhotoSize = clamp(try? c.decodeIfPresent(Double.self, forKey: .minimumPhotoSize), 0.02, 0.3, minimumPhotoSize)
+        edgeTrim = clamp(try? c.decodeIfPresent(Double.self, forKey: .edgeTrim), 0, 0.03, edgeTrim)
+        analysisMaxDimension = Int(clamp((try? c.decodeIfPresent(Int.self, forKey: .analysisMaxDimension)).map(Double.init),
+                                         500, 4000, Double(analysisMaxDimension)))
+    }
 }
 
 public struct DetectedPhoto: Equatable, Sendable {

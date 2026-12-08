@@ -13,24 +13,24 @@ struct PhotoItem: Identifiable {
     var isManual = false
     /// Straightened crop before rotation.
     var baseThumbnail: CGImage?
-    /// Crop as it will be exported (rotated).
+    /// Crop as it will be saved (rotated).
     var thumbnail: CGImage?
 
     var warnings: [String] {
         var w: [String] = []
         if let d = detection {
-            if d.looksSuspicious { w.append("Odd shape: may be two photos touching, or partly missed") }
-            if d.touchesEdge { w.append("Touches the edge of the scan: may be cut off") }
+            if d.looksSuspicious { w.append("Odd shape — may be two photos touching, or part of one.") }
+            if d.touchesEdge { w.append("Touches the edge of the scan — may be cut off.") }
         }
         return w
     }
 
     var orientationNote: String? {
-        if quarterTurns != orientation.quarterTurns { return "Rotated by you" }
+        if quarterTurns != orientation.quarterTurns { return "Turned by you." }
         switch orientation.confidence {
         case .high: return nil
-        case .low: return "Check orientation (\(orientation.reason))"
-        case .none: return "Orientation not detected"
+        case .low: return "Check which way up (\(orientation.reason))."
+        case .none: return "Couldn’t tell which way up."
         }
     }
 
@@ -48,12 +48,13 @@ enum ScanStatus: Equatable {
 
 struct ScanItem: Identifiable {
     let id = UUID()
-    let url: URL
+    let source: ScanSource
     var status: ScanStatus = .pending
     var thumbnail: CGImage?
     var photos: [PhotoItem] = []
 
-    var name: String { url.deletingPathExtension().lastPathComponent }
+    var url: URL { source.url }
+    var name: String { source.baseName }
     var includedPhotos: [PhotoItem] { photos.filter(\.included) }
     var reviewCount: Int { photos.filter(\.needsReview).count }
     var isReady: Bool { status == .ready || status == .exported }
@@ -66,6 +67,31 @@ struct AppSettings: Codable, Equatable {
     var revealAfterExport = true
     /// Use the scan's own folder when no output folder is chosen.
     var exportNextToScans = false
+    /// View → Text Size: 1, 1.25, 1.5 or 2.
+    var textSize: Double = 1
+
+    init() {}
+
+    /// Anything missing or unreadable goes back to its default.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        processing = (try? c.decodeIfPresent(ProcessingOptions.self, forKey: .processing)) ?? processing
+        outputFolderPath = (try? c.decodeIfPresent(String.self, forKey: .outputFolderPath)) ?? nil
+        revealAfterExport = (try? c.decodeIfPresent(Bool.self, forKey: .revealAfterExport)) ?? revealAfterExport
+        exportNextToScans = (try? c.decodeIfPresent(Bool.self, forKey: .exportNextToScans)) ?? exportNextToScans
+        let size = (try? c.decodeIfPresent(Double.self, forKey: .textSize)) ?? 1
+        textSize = Theme.textSizes.contains(size) ? size : 1
+    }
+}
+
+/// The message at the top of the window: what happened, and what to do. Stays until dismissed
+/// or replaced. A change that loses work carries an Undo.
+struct Notice: Identifiable {
+    let id = UUID()
+    var text: String
+    var warn = false
+    var undo: (() -> Void)?
 }
 
 @MainActor
@@ -80,7 +106,7 @@ final class AppModel: ObservableObject {
         didSet { saveSettings() }
     }
     @Published var exportProgress: Double?
-    @Published var message: String?
+    @Published var notice: Notice?
 
     private var processingTask: Task<Void, Never>?
     private static let settingsKey = "ScanSorterSettings"
@@ -93,6 +119,7 @@ final class AppModel: ObservableObject {
         } else {
             settings = AppSettings()
         }
+        if !ImageSupport.canWrite(settings.processing.format) { settings.processing.format = .jpeg }
     }
 
     private func saveSettings() {
@@ -101,17 +128,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func say(_ text: String, warn: Bool = false, undo: (() -> Void)? = nil) {
+        notice = Notice(text: text, warn: warn, undo: undo)
+    }
+
     // MARK: - Lookup
 
     var selectedScan: ScanItem? { scans.first { $0.id == selectedScanID } }
 
     var outputFolder: URL? { settings.outputFolderPath.map { URL(fileURLWithPath: $0, isDirectory: true) } }
 
-    var isProcessing: Bool { scans.contains { $0.status == .pending || $0.status == .processing } }
+    var isProcessing: Bool { scans.contains { !$0.isFinished } }
 
     var processedCount: Int { scans.filter(\.isFinished).count }
 
     var totalPhotoCount: Int { scans.filter(\.isReady).reduce(0) { $0 + $1.includedPhotos.count } }
+
+    var reviewCount: Int { scans.reduce(0) { $0 + $1.reviewCount } }
 
     var exportableScans: [ScanItem] { scans.filter { $0.status == .ready && !$0.includedPhotos.isEmpty } }
 
@@ -123,47 +156,79 @@ final class AppModel: ObservableObject {
         if scans[s].status == .exported { scans[s].status = .ready }
     }
 
+    // MARK: - Text size
+
+    func changeTextSize(by step: Int) {
+        let sizes = Theme.textSizes
+        let i = sizes.firstIndex(of: settings.textSize) ?? 0
+        settings.textSize = sizes[min(max(i + step, 0), sizes.count - 1)]
+    }
+
     // MARK: - Adding scans
 
     func showOpenPanel() {
         let panel = NSOpenPanel()
         panel.title = "Add Scans"
+        panel.message = "Choose scans or folders of scans. Each page of a PDF or multi-page TIFF is a scan of its own."
         panel.prompt = "Add"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
-        panel.allowedContentTypes = [.image, .folder]
+        panel.allowedContentTypes = ImageSupport.readableTypes + [.folder]
         if panel.runModal() == .OK { add(panel.urls) }
     }
 
     func add(_ urls: [URL]) {
         var files: [URL] = []
+        var skipped = 0
         let fm = FileManager.default
         for url in urls {
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { skipped += 1; continue }
             if isDir.boolValue {
                 let items = fm.enumerator(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])?
                     .compactMap { $0 as? URL } ?? []
-                files += items.filter(ImageSupport.isSupportedImage)
+                files += items.filter(ImageSupport.isSupported)
                     .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-            } else if ImageSupport.isSupportedImage(url) {
+            } else if ImageSupport.isSupported(url) {
                 files.append(url)
+            } else {
+                skipped += 1
             }
         }
-        let existing = Set(scans.map { $0.url.standardizedFileURL })
-        let new = files.filter { !existing.contains($0.standardizedFileURL) }.map { ScanItem(url: $0) }
-        guard !new.isEmpty else {
-            if !files.isEmpty { message = "Those scans are already in the list." }
+        let existing = Set(scans.map(\.source))
+        let new = files.flatMap(ImageSupport.sources(for:)).filter { !existing.contains($0) }.map { ScanItem(source: $0) }
+        if new.isEmpty {
+            if !files.isEmpty {
+                say("Those scans are already in the list.")
+            } else if skipped > 0 {
+                say("Scan Sorter can’t open \(skipped == 1 ? "that file" : "those files"). Add images (JPEG, TIFF, PNG, HEIC and more) or PDFs.", warn: true)
+            }
             return
         }
         scans += new
         if selectedScanID == nil { selectedScanID = new.first?.id }
+        if skipped > 0 {
+            say("Added \(new.count) scan\(new.count == 1 ? "" : "s"). \(skipped) file\(skipped == 1 ? " isn’t an image or PDF and was" : "s aren’t images or PDFs and were") left out.")
+        }
         startProcessing()
     }
 
+    /// Removes scans from the list (the files are not touched), with an Undo.
     func remove(_ ids: Set<UUID>) {
+        let removed = Array(scans.enumerated().filter { ids.contains($0.element.id) })
+        guard !removed.isEmpty else { return }
+        let wasSelected = selectedScanID
         scans.removeAll { ids.contains($0.id) }
         if let sel = selectedScanID, ids.contains(sel) { selectedScanID = scans.first?.id }
+        let n = removed.count
+        say("Removed \(n) scan\(n == 1 ? "" : "s") from the list. The files are still where they were.") { [weak self] in
+            guard let self else { return }
+            for (offset, scan) in removed {
+                self.scans.insert(scan, at: min(offset, self.scans.count))
+            }
+            self.selectedScanID = wasSelected
+            self.notice = nil
+        }
     }
 
     func removeExported() {
@@ -172,9 +237,24 @@ final class AppModel: ObservableObject {
 
     // MARK: - Processing
 
+    /// Detects photos again with the current settings. Changes made by hand can be undone.
     func redetect(_ ids: Set<UUID>) {
+        let before = scans.filter { ids.contains($0.id) && $0.status != .processing }
+        guard !before.isEmpty else { return }
         for i in scans.indices where ids.contains(scans[i].id) && scans[i].status != .processing {
             scans[i].status = .pending
+        }
+        let edited = before.contains { s in
+            s.photos.contains { $0.isManual || !$0.included || $0.quarterTurns != $0.orientation.quarterTurns }
+        }
+        if edited {
+            say("Detecting photos again. Your changes to \(before.count == 1 ? "this scan" : "these scans") will be replaced.") { [weak self] in
+                guard let self else { return }
+                for old in before {
+                    if let i = self.index(of: old.id) { self.scans[i] = old }
+                }
+                self.notice = nil
+            }
         }
         startProcessing()
     }
@@ -186,7 +266,6 @@ final class AppModel: ObservableObject {
         processingTask = Task { [weak self] in
             await self?.runQueue()
             self?.processingTask = nil
-            // Anything queued while the last batch was finishing.
             if self?.scans.contains(where: { $0.status == .pending }) == true { self?.startProcessing() }
         }
     }
@@ -197,9 +276,9 @@ final class AppModel: ObservableObject {
             func launchNext() -> Bool {
                 guard let i = scans.firstIndex(where: { $0.status == .pending }) else { return false }
                 scans[i].status = .processing
-                let id = scans[i].id, url = scans[i].url, options = settings.processing
+                let id = scans[i].id, source = scans[i].source, options = settings.processing
                 group.addTask {
-                    (id, Result { try ScanProcessor.analyze(url: url, options: options) })
+                    (id, Result { try ScanProcessor.analyze(source: source, options: options) })
                 }
                 return true
             }
@@ -215,7 +294,7 @@ final class AppModel: ObservableObject {
 
     private func apply(_ result: Result<ScanAnalysis, Error>, to id: UUID) {
         guard let i = index(of: id) else { return }
-        // Scan was re-queued while it was being processed: let the newer run win.
+        // Undone, or queued again while running: the newer state wins.
         guard scans[i].status == .processing else { return }
         switch result {
         case .success(let analysis):
@@ -241,9 +320,9 @@ final class AppModel: ObservableObject {
     func loadPreview(for scanID: UUID) async {
         if preview?.scanID == scanID { return }
         guard let scan = scans.first(where: { $0.id == scanID }) else { return }
-        let url = scan.url
+        let source = scan.source
         let image = await Task.detached(priority: .userInitiated) {
-            try? ImageSupport.loadPreview(url, maxPixelSize: ScanProcessor.previewMaxPixelSize)
+            try? ImageSupport.loadPreview(source, maxPixelSize: ScanProcessor.previewMaxPixelSize)
         }.value
         if let image, selectedScanID == scanID { preview = (scanID, image) }
     }
@@ -262,16 +341,24 @@ final class AppModel: ObservableObject {
     }
 
     func deletePhoto(_ photoID: UUID, in scanID: UUID) {
-        guard let s = index(of: scanID) else { return }
-        scans[s].photos.removeAll { $0.id == photoID }
+        guard let s = index(of: scanID), let p = scans[s].photos.firstIndex(where: { $0.id == photoID }) else { return }
+        let oldStatus = scans[s].status
+        let photo = scans[s].photos.remove(at: p)
         if scans[s].status == .exported { scans[s].status = .ready }
         if selectedPhotoID == photoID { selectedPhotoID = nil }
+        say("Removed photo \(p + 1) from “\(scans[s].name)”.") { [weak self] in
+            guard let self, let s = self.index(of: scanID) else { return }
+            self.scans[s].photos.insert(photo, at: min(p, self.scans[s].photos.count))
+            self.scans[s].status = oldStatus
+            self.selectedPhotoID = photo.id
+            self.notice = nil
+        }
     }
 
     func rotateSelected(by delta: Int) {
         guard let scanID = selectedScanID else { return }
         guard let photoID = selectedPhotoID else {
-            // No photo selected: rotate every photo on this scan.
+            // No photo selected: turn every photo on this scan.
             for p in selectedScan?.photos ?? [] { rotate(p.id, in: scanID, by: delta) }
             return
         }
@@ -295,20 +382,31 @@ final class AppModel: ObservableObject {
         selectedScanID = scans[next].id
     }
 
+    func selectAdjacentPhoto(_ offset: Int) {
+        guard let photos = selectedScan?.photos, !photos.isEmpty else { return }
+        let current = selectedPhotoID.flatMap { id in photos.firstIndex { $0.id == id } } ?? (offset > 0 ? -1 : photos.count)
+        selectedPhotoID = photos[min(max(current + offset, 0), photos.count - 1)].id
+    }
+
     func selectNextNeedingReview() {
         guard !scans.isEmpty else { return }
         let start = selectedScanID.flatMap(index(of:)) ?? -1
         for step in 1...scans.count {
             let i = (start + step) % scans.count
-            if scans[i].reviewCount > 0 || scans[i].status == .ready && scans[i].photos.isEmpty {
+            if scans[i].reviewCount > 0 || (scans[i].status == .ready && scans[i].photos.isEmpty) {
                 selectedScanID = scans[i].id
                 return
             }
         }
-        message = "Nothing needs reviewing."
+        say("Nothing needs checking.")
     }
 
-    /// Adds a photo the detector missed, from a rectangle drawn on the preview.
+    /// Esc: lets go of the selected photo first, then the message.
+    func escape() {
+        if selectedPhotoID != nil { selectedPhotoID = nil } else { notice = nil }
+    }
+
+    /// Adds a photo the detector missed, from a box drawn on the scan.
     func addManualPhoto(quad: Quad, to scanID: UUID) {
         guard let preview, preview.scanID == scanID else { return }
         let image = preview.image, options = settings.processing
@@ -329,11 +427,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func restoreDefaults() {
+        let old = settings
+        var fresh = AppSettings()
+        fresh.outputFolderPath = old.outputFolderPath
+        fresh.exportNextToScans = old.exportNextToScans
+        fresh.textSize = old.textSize
+        settings = fresh
+        say("Settings are back to their defaults. Detect All Again applies them to scans already in the list.") { [weak self] in
+            self?.settings = old
+            self?.notice = nil
+        }
+    }
+
     // MARK: - Export
 
     func chooseOutputFolder() {
         let panel = NSOpenPanel()
-        panel.title = "Choose Output Folder"
+        panel.title = "Choose a Folder for Photos"
         panel.prompt = "Choose"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -353,26 +464,37 @@ final class AppModel: ObservableObject {
             guard outputFolder != nil else { return }
         }
         let jobs = ids.compactMap { id in scans.first { $0.id == id } }.filter { $0.isReady && !$0.includedPhotos.isEmpty }
-        guard !jobs.isEmpty else { message = "Nothing to export yet."; return }
+        guard !jobs.isEmpty else {
+            say("There are no photos to export yet. Add scans, and wait for Scan Sorter to find the photos on them.")
+            return
+        }
 
         let options = settings.processing
+        let ext = options.format.fileExtension
         let outputFolder = self.outputFolder
         let nextToScans = settings.exportNextToScans
         var usedNames = Set<String>()
-        var work: [(UUID, URL, URL, [PhotoExportRequest])] = []
+        var work: [(UUID, ScanSource, URL, [PhotoExportRequest])] = []
         for scan in jobs {
             let folder = (nextToScans || outputFolder == nil) ? scan.url.deletingLastPathComponent() : outputFolder!
             let photos = scan.includedPhotos
-            let requests = photos.enumerated().map { (n, p) -> PhotoExportRequest in
-                var name = photos.count == 1 ? "\(scan.name).jpg" : String(format: "%@_%02d.jpg", scan.name, n + 1)
+            var requests: [PhotoExportRequest] = []
+            for (n, p) in photos.enumerated() {
+                let base = photos.count == 1 ? scan.name : String(format: "%@_%02d", scan.name, n + 1)
+                var name = base
                 var k = 2
-                while usedNames.contains(folder.appendingPathComponent(name).path.lowercased()) {
-                    name = String(format: "%@_%02d (%d).jpg", scan.name, n + 1, k); k += 1
+                // Never write over the scan itself, or another photo in this export.
+                func path(_ candidate: String) -> String {
+                    folder.appendingPathComponent(candidate).appendingPathExtension(ext).path.lowercased()
                 }
-                usedNames.insert(folder.appendingPathComponent(name).path.lowercased())
-                return PhotoExportRequest(quad: p.quad, quarterTurns: p.quarterTurns, fileName: name)
+                while usedNames.contains(path(name)) || path(name) == scan.url.path.lowercased() {
+                    name = "\(base) (\(k))"
+                    k += 1
+                }
+                usedNames.insert(path(name))
+                requests.append(PhotoExportRequest(quad: p.quad, quarterTurns: p.quarterTurns, baseName: name))
             }
-            work.append((scan.id, scan.url, folder, requests))
+            work.append((scan.id, scan.source, folder, requests))
         }
 
         exportProgress = 0
@@ -385,7 +507,7 @@ final class AppModel: ObservableObject {
                 func launch() {
                     guard let job = queue.popFirst() else { return }
                     group.addTask {
-                        (job.0, Result { try ScanProcessor.export(scanURL: job.1, photos: job.3, to: job.2, options: options) })
+                        (job.0, Result { try ScanProcessor.export(source: job.1, photos: job.3, to: job.2, options: options) })
                     }
                 }
                 for _ in 0..<2 { launch() }
@@ -399,16 +521,20 @@ final class AppModel: ObservableObject {
                         lastFolder = urls.first?.deletingLastPathComponent()
                         if let i = index(of: id) { scans[i].status = .exported }
                     case .failure(let error):
-                        let name = scans.first { $0.id == id }?.url.lastPathComponent ?? "scan"
+                        let name = scans.first { $0.id == id }?.source.displayName ?? "A scan"
                         failures.append("\(name): \(error.localizedDescription)")
                     }
                     launch()
                 }
             }
             exportProgress = nil
-            message = failures.isEmpty
-                ? "Exported \(written) photo\(written == 1 ? "" : "s")."
-                : "Exported \(written) photos. \(failures.count) failed:\n" + failures.joined(separator: "\n")
+            let photos = "\(written) photo\(written == 1 ? "" : "s")"
+            if failures.isEmpty {
+                say("Saved \(photos) as \(options.format.name).")
+            } else {
+                say("Saved \(photos). \(failures.count) scan\(failures.count == 1 ? "" : "s") couldn’t be saved — "
+                    + failures.joined(separator: " "), warn: true)
+            }
             if settings.revealAfterExport, let folder = lastFolder {
                 NSWorkspace.shared.open(folder)
             }

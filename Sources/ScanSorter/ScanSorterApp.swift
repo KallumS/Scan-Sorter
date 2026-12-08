@@ -5,6 +5,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Needed when launched as a bare executable (e.g. `swift run`) rather than an .app bundle.
         NSApp.setActivationPolicy(.regular)
+        // Always dark: the house scheme, and Apple allows it for apps built around photos.
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -20,7 +22,10 @@ struct ScanSorterApp: App {
         Window("Scan Sorter", id: "main") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 960, minHeight: 640)
+                .environment(\.textScale, CGFloat(model.settings.textSize))
+                .preferredColorScheme(.dark)
+                .tint(Theme.control)
+                .frame(minWidth: 400 * model.settings.textSize + 500, minHeight: 300 * model.settings.textSize + 300)
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -30,28 +35,62 @@ struct ScanSorterApp: App {
                 Button("Export All Photos") { model.exportAll() }
                     .keyboardShortcut("e")
                     .disabled(model.exportableScans.isEmpty || model.exportProgress != nil)
-                Button("Choose Output Folder…") { model.chooseOutputFolder() }
+                Button("Choose a Folder for Photos…") { model.chooseOutputFolder() }
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") { model.notice?.undo?() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(model.notice?.undo == nil)
+            }
+            CommandGroup(after: .toolbar) {
+                Picker("Text Size", selection: $model.settings.textSize) {
+                    ForEach(Theme.textSizes, id: \.self) { s in
+                        Text("\(Int(s * 100))%").tag(s)
+                    }
+                }
+                Button("Make Text Bigger") { model.changeTextSize(by: 1) }
+                    .keyboardShortcut("=", modifiers: .command)
+                Button("Make Text Smaller") { model.changeTextSize(by: -1) }
+                    .keyboardShortcut("-", modifiers: .command)
+                Button("Actual Text Size") { model.settings.textSize = 1 }
+                    .keyboardShortcut("0", modifiers: .command)
+                Divider()
             }
             CommandMenu("Photo") {
-                Button("Rotate Left") { model.rotateSelected(by: -1) }
+                Button("Turn Anticlockwise") { model.rotateSelected(by: -1) }
                     .keyboardShortcut("[", modifiers: .command)
-                Button("Rotate Right") { model.rotateSelected(by: 1) }
+                Button("Turn Clockwise") { model.rotateSelected(by: 1) }
                     .keyboardShortcut("]", modifiers: .command)
-                Button("Include / Exclude") { model.toggleSelectedIncluded() }
+                Button("Save or Skip Photo") { model.toggleSelectedIncluded() }
                     .keyboardShortcut("i", modifiers: .command)
+                Button("Remove Photo") { model.deleteSelectedPhoto() }
+                    .keyboardShortcut(.delete, modifiers: .command)
                 Divider()
+                Button("Next Photo") { model.selectAdjacentPhoto(1) }
+                    .keyboardShortcut(.rightArrow, modifiers: .command)
+                Button("Previous Photo") { model.selectAdjacentPhoto(-1) }
+                    .keyboardShortcut(.leftArrow, modifiers: .command)
                 Button("Next Scan") { model.selectAdjacentScan(1) }
                     .keyboardShortcut(.downArrow, modifiers: .command)
                 Button("Previous Scan") { model.selectAdjacentScan(-1) }
                     .keyboardShortcut(.upArrow, modifiers: .command)
-                Button("Next Scan Needing Review") { model.selectNextNeedingReview() }
+                Button("Next Scan to Check") { model.selectNextNeedingReview() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
+                Divider()
+                Button("Detect Photos Again") {
+                    if let id = model.selectedScanID { model.redetect([id]) }
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(model.selectedScanID == nil)
             }
         }
 
         Settings {
             SettingsView()
                 .environmentObject(model)
+                .environment(\.textScale, CGFloat(model.settings.textSize))
+                .preferredColorScheme(.dark)
+                .tint(Theme.control)
         }
     }
 }

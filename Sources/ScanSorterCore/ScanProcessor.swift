@@ -9,10 +9,26 @@ public struct ProcessingOptions: Codable, Equatable, Sendable {
     public var autoOrient = true
     /// Level photos that were placed on the scanner at a slight angle.
     public var straighten = true
-    /// JPEG quality, 0...1.
+    /// File format photos are saved in.
+    public var format = OutputFormat.jpeg
+    /// Quality for lossy formats (JPEG, HEIC, JPEG 2000, WebP, AVIF), 0...1.
     public var jpegQuality = 0.95
+    /// Keep 16 bits a channel from a 48-bit scan, in formats that can hold it (PNG, TIFF).
+    public var keepHighBitDepth = true
 
     public init() {}
+
+    /// Anything missing or unreadable in saved settings goes back to its default.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        detection = (try? c.decodeIfPresent(DetectionSettings.self, forKey: .detection)) ?? detection
+        autoOrient = (try? c.decodeIfPresent(Bool.self, forKey: .autoOrient)) ?? autoOrient
+        straighten = (try? c.decodeIfPresent(Bool.self, forKey: .straighten)) ?? straighten
+        format = (try? c.decodeIfPresent(OutputFormat.self, forKey: .format)) ?? format
+        jpegQuality = min(max((try? c.decodeIfPresent(Double.self, forKey: .jpegQuality)) ?? jpegQuality, 0.5), 1)
+        keepHighBitDepth = (try? c.decodeIfPresent(Bool.self, forKey: .keepHighBitDepth)) ?? keepHighBitDepth
+    }
 }
 
 public struct AnalyzedPhoto: @unchecked Sendable {
@@ -32,12 +48,13 @@ public struct ScanAnalysis: @unchecked Sendable {
 public struct PhotoExportRequest: Sendable {
     public var quad: Quad
     public var quarterTurns: Int
-    public var fileName: String
+    /// Without extension: the format's is added.
+    public var baseName: String
 
-    public init(quad: Quad, quarterTurns: Int, fileName: String) {
+    public init(quad: Quad, quarterTurns: Int, baseName: String) {
         self.quad = quad
         self.quarterTurns = quarterTurns
-        self.fileName = fileName
+        self.baseName = baseName
     }
 }
 
@@ -47,8 +64,8 @@ public enum ScanProcessor {
     public static let thumbnailMaxPixelSize = 360
 
     /// Detects every photo on a scan and works out its orientation.
-    public static func analyze(url: URL, options: ProcessingOptions) throws -> ScanAnalysis {
-        let preview = try ImageSupport.loadPreview(url, maxPixelSize: previewMaxPixelSize)
+    public static func analyze(source: ScanSource, options: ProcessingOptions) throws -> ScanAnalysis {
+        let preview = try ImageSupport.loadPreview(source, maxPixelSize: previewMaxPixelSize)
         return analyze(preview: preview, options: options)
     }
 
@@ -84,18 +101,20 @@ public enum ScanProcessor {
         return AnalyzedPhoto(quad: quad, detection: nil, orientation: orientation, thumbnail: thumb)
     }
 
-    /// Exports photos from a scan at full resolution. Returns the written files.
-    public static func export(scanURL: URL, photos: [PhotoExportRequest], to folder: URL, options: ProcessingOptions) throws -> [URL] {
-        let full = try ImageSupport.loadFullImage(scanURL)
-        let dpi = ImageSupport.dpi(of: scanURL)
-        var colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-        if let cs = full.colorSpace, cs.model == .rgb { colorSpace = cs }
+    /// Saves photos from a scan at full resolution, in the chosen format. Returns the written files.
+    public static func export(source: ScanSource, photos: [PhotoExportRequest], to folder: URL, options: ProcessingOptions) throws -> [URL] {
+        let format = options.format
+        guard ImageSupport.canWrite(format) else { throw ScanSorterError.formatUnavailable(format) }
+        let full = try ImageSupport.loadFullImage(source)
+        let sixteen = options.keepHighBitDepth && format.supportsHighBitDepth && full.bitsPerComponent > 8
         var written: [URL] = []
         for photo in photos {
-            let img = PhotoExtractor.extract(from: full, quad: photo.quad, straighten: options.straighten, quarterTurns: photo.quarterTurns)
-            guard let cg = ImageSupport.render(img, colorSpace: colorSpace) else { throw ScanSorterError.cannotRender }
-            let url = folder.appendingPathComponent(photo.fileName)
-            try ImageSupport.writeJPEG(cg, to: url, quality: options.jpegQuality, dpi: dpi)
+            let img = PhotoExtractor.extract(from: full.image, quad: photo.quad, straighten: options.straighten, quarterTurns: photo.quarterTurns)
+            guard let cg = ImageSupport.renderForExport(img, sixteenBit: sixteen, colorSpace: full.colorSpace) else {
+                throw ScanSorterError.cannotRender
+            }
+            let url = folder.appendingPathComponent(photo.baseName).appendingPathExtension(format.fileExtension)
+            try ImageSupport.write(cg, to: url, format: format, quality: options.jpegQuality, dpi: full.dpi)
             written.append(url)
         }
         return written
