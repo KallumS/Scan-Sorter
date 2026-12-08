@@ -16,7 +16,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build
         run: |
@@ -39,7 +39,7 @@ jobs:
         run: ./scripts/build-app.sh
       - name: Zip app
         run: cd build && ditto -c -k --keepParent "Scan Sorter.app" ScanSorter.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: ScanSorter-app-${{ matrix.os }}
           path: build/ScanSorter.zip

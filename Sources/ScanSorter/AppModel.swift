@@ -273,23 +273,25 @@ final class AppModel: ObservableObject {
     private func runQueue() async {
         await withTaskGroup(of: (UUID, Result<ScanAnalysis, Error>).self) { group in
             var running = 0
-            func launchNext() -> Bool {
-                guard let i = scans.firstIndex(where: { $0.status == .pending }) else { return false }
-                scans[i].status = .processing
-                let id = scans[i].id, source = scans[i].source, options = settings.processing
-                group.addTask {
-                    (id, Result { try ScanProcessor.analyze(source: source, options: options) })
-                }
-                return true
-            }
-            while running < Self.maxConcurrent && launchNext() { running += 1 }
+            while running < Self.maxConcurrent && launchNext(&group) { running += 1 }
             while let next = await group.next() {
                 let (id, result) = next
                 running -= 1
                 apply(result, to: id)
-                while running < Self.maxConcurrent && launchNext() { running += 1 }
+                while running < Self.maxConcurrent && launchNext(&group) { running += 1 }
             }
         }
+    }
+
+    /// Starts the next waiting scan, if there is one.
+    private func launchNext(_ group: inout TaskGroup<(UUID, Result<ScanAnalysis, Error>)>) -> Bool {
+        guard let i = scans.firstIndex(where: { $0.status == .pending }) else { return false }
+        scans[i].status = .processing
+        let id = scans[i].id, source = scans[i].source, options = settings.processing
+        group.addTask {
+            (id, Result { try ScanProcessor.analyze(source: source, options: options) })
+        }
+        return true
     }
 
     private func apply(_ result: Result<ScanAnalysis, Error>, to id: UUID) {
