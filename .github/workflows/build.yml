@@ -1,0 +1,38 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -o pipefail
+          swift build -c release 2>&1 | tee build.log
+      - name: Test
+        run: |
+          set -o pipefail
+          swift test -c release 2>&1 | tee test.log
+      - name: Report compiler and test errors as annotations
+        if: failure()
+        run: |
+          cat build.log test.log 2>/dev/null \
+            | grep -E '^/.+:[0-9]+:([0-9]+:)? error: ' \
+            | sort -u | head -50 \
+            | sed -E 's#^'"$GITHUB_WORKSPACE"'/##; s#^([^:]+):([0-9]+):([0-9]+:)? error: (.*)$#::error file=\1,line=\2::\4#' || true
+          grep -E "XCTAssert|failed \(|error:" test.log 2>/dev/null | head -40 | sed 's/^/::error::/' || true
+
+      - name: Build app bundle
+        run: ./scripts/build-app.sh
+      - name: Zip app
+        run: cd build && ditto -c -k --keepParent "Scan Sorter.app" ScanSorter.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScanSorter-app
+          path: build/ScanSorter.zip
