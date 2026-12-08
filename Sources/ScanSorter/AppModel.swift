@@ -204,7 +204,8 @@ final class AppModel: ObservableObject {
                 return true
             }
             while running < Self.maxConcurrent && launchNext() { running += 1 }
-            while let (id, result) = await group.next() {
+            while let next = await group.next() {
+                let (id, result) = next
                 running -= 1
                 apply(result, to: id)
                 while running < Self.maxConcurrent && launchNext() { running += 1 }
@@ -388,7 +389,8 @@ final class AppModel: ObservableObject {
                     }
                 }
                 for _ in 0..<2 { launch() }
-                while let (id, result) = await group.next() {
+                while let next = await group.next() {
+                    let (id, result) = next
                     done += 1
                     exportProgress = Double(done) / Double(work.count)
                     switch result {

@@ -25,7 +25,7 @@ public enum OrientationDetector {
     public static func detect(_ image: CGImage) -> OrientationGuess {
         // Faces are the strongest signal in family photos.
         let faces = (0..<4).map { faceScore(image, turns: $0) }
-        if let pick = choose(faces.map(\.score), minimum: 0.4) {
+        if let pick = choose(faces.map { $0.score }, minimum: 0.4) {
             let count = faces[pick.index].count
             return OrientationGuess(quarterTurns: pick.index,
                                     confidence: pick.margin > 0.5 ? .high : .low,

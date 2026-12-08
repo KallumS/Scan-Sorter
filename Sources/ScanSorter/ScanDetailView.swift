@@ -66,7 +66,7 @@ struct ScanPreview: View {
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .shadow(radius: 3)
-                .overlay { GeometryReader { geo in overlay(size: geo.size) } }
+                .overlay { GeometryReader { geo in annotations(size: geo.size) } }
                 .overlay {
                     if scan.status == .processing || scan.status == .pending {
                         ProgressView().controlSize(.large)
@@ -85,7 +85,7 @@ struct ScanPreview: View {
         }
     }
 
-    @ViewBuilder private func overlay(size: CGSize) -> some View {
+    @ViewBuilder private func annotations(size: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
             Color.clear.contentShape(Rectangle())
 
