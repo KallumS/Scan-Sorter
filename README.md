@@ -23,7 +23,7 @@ contrast and wording (see `docs/COLOUR.md` and `docs/decisions/`).
 
 ### Option A: download the build
 Every push builds the app on GitHub Actions. Open the repository's **Actions** tab, pick the latest
-green run of *Build and test*, and download **ScanSorter-app-macos-15** at the bottom. Unzip it and move
+green run of *Build and test*, and download **ScanSorter-app-macos-15-intel** (or **ScanSorter-app-macos-15** if that job ran) at the bottom. Both are the Apple Silicon app. Unzip it and move
 `Scan Sorter.app` to Applications.
 
 The app isn't notarised, so the first time macOS will refuse to open it. Either right-click it and
@@ -126,6 +126,19 @@ Tests paint synthetic scans (tilted photos, white and black backgrounds, bright 
 corner, dust, white-bordered prints) and check what's detected; round-trip scans through every
 format in and out (multi-page TIFF, PDF, 16-bit); and hold the house colours and wording rules.
 `CLAUDE.md` describes the code and the rules for new code.
+
+There is no Swift in the Linux container Claude works in, so CI (GitHub Actions on macOS) compiles
+and tests every push. `tools/prototype/` holds the detector in Python, where it was worked out.
+
+## The project's notes
+
+| | |
+|---|---|
+| `CLAUDE.md` | How the code is laid out, the rules for new code, how to test, what has been learned. |
+| `docs/HANDOVER.md` | The prompt to start a fresh Claude session with. |
+| `docs/decisions/` | Why things are the way they are. |
+| `docs/sessions/` | What happened in each session, with the chat itself. |
+| `docs/COLOUR.md` | The colour scheme and where each colour goes. |
 
 ## License
 

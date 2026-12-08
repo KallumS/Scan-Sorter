@@ -4,3 +4,5 @@ build/
 .swiftpm/
 DerivedData/
 .DS_Store
+tools/prototype/*.jpg
+tools/prototype/*.png
