@@ -24,6 +24,10 @@ the words or how the docs are kept, do what Good Idea does.
 | `Sources/ScanSorter/` | The window. `Theme.swift` (colours, fonts, `Px`, `HouseButtonStyle`, `HouseCheckboxStyle`, `ChoiceRow`, `FlowRow`), `AppModel.swift` (state, the queue, messages with Undo, export), the views. |
 | `docs/COLOUR.md` | The colour scheme and where each colour goes. Kept by hand. |
 | `docs/decisions/` | Why things are the way they are, one file per decision. |
+| `docs/sessions/` | What happened in a session, written at the end of it; the chat itself beside it. |
+| `docs/HANDOVER.md` | The prompt to start a fresh session with. Update it at the end of each session. |
+| `tools/prototype/` | The detector in Python (numpy), where it was worked out. Try detector changes here first. |
+| `scripts/` | `build-app.sh` (the .app bundle), `make-icon.swift` (the icon). |
 
 ## Rules for new code
 
@@ -59,12 +63,47 @@ swift test -c release
 Release, because the detector's loops are slow in debug. `PhotoDetectorTests`
 paint synthetic scans; `ScanProcessorTests` and `FormatTests` round-trip real
 files in every format; `HouseStyleTests` hold the palette and the writing.
-There is no Swift toolchain in a Linux container: the tests run on GitHub
-Actions (macOS 15 arm64, with an Intel runner as fallback when arm64 runners
-are short). A detector change can be tried first in Python with numpy on the
-same synthetic scans.
+There is no Swift toolchain in a Linux container (and download.swift.org is
+blocked): the tests run on GitHub Actions. Push, then read the results from
+the check runs:
+
+```
+gh api repos/KallumS/Scan-Sorter/commits/<sha>/check-runs --jq '.check_runs[] | [.id,.name,.status,.conclusion] | @tsv'
+gh api repos/KallumS/Scan-Sorter/check-runs/<id>/annotations --jq '.[] | "\(.path):\(.start_line) \(.message)"'
+```
+
+Actions logs are blocked by the proxy, so the workflow turns every compiler
+and test error into an annotation. Two jobs: `macos-15` (arm64) and
+`macos-15-intel`. In December 2026 the arm64 job was cancelled every time for
+lack of runners; the Intel job reports, and still builds the Apple Silicon app.
+Wait for them with a Monitor, not sleeps.
+
+A detector change can be tried first in Python (`tools/prototype/`) on the
+same painted scans.
 
 ## Releasing
 
 `scripts/build-app.sh` builds `build/Scan Sorter.app`; CI uploads it zipped as
-an artifact on every push.
+an artifact on every push (`ScanSorter-app-macos-15-intel`, and
+`ScanSorter-app-macos-15` when that job runs).
+
+At the end of a session: a session log in `docs/sessions/` (never rewrite an
+old one), a decision record for any change in behaviour, and `CLAUDE.md`, the
+README and `docs/HANDOVER.md` brought up to date.
+
+## What has been learned
+
+- **Measure contrast before writing a colour down.** Two of the first greys
+  chosen for the selected row and the message bar put the dim text under
+  7:1; `HouseStyleTests` would have caught it, but only after a CI round.
+- **SwiftUI concurrency**: a local function inside `withTaskGroup`'s closure
+  is not on the main actor, so it can't touch the model's state; make it a
+  method of `AppModel` instead.
+- **Wording tests read the source**: a string built with interpolation that
+  holds quotes defeats a simple literal regex. Keep message checks
+  line-based (`say("` lines end with `."`).
+- **CI virtual machines may not encode HEIC or AVIF**; the format tests skip
+  those two when writing fails, rather than fail.
+- **The app has not yet been seen running.** Everything above is held by
+  tests, not by eyes: when the user reports what they see, believe that over
+  the tests.
