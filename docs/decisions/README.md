@@ -8,3 +8,4 @@ dated section and a status note.
 | --- | --- |
 | [0001](0001-the-house-style-and-apples-hig.md) | The window follows the house style and Apple's HIG, as Good Idea does |
 | [0002](0002-every-popular-format-in-and-out.md) | Every popular format in and out |
+| [0003](0003-asks-before-replacing-photos.md) | Asks before writing over photos |
