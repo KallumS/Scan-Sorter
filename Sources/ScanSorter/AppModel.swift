@@ -457,6 +457,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Photos of these names are already in the folder: what to do with them, or nil to not export.
+    func askAboutReplacing(_ files: [URL]) -> ExportNames.Existing? {
+        let alert = NSAlert()
+        alert.messageText = files.count == 1
+            ? "“\(files[0].lastPathComponent)” is already in the folder."
+            : "\(files.count) photos of the same names are already in the folder."
+        alert.informativeText = "Replacing them can’t be undone. Keep Both saves the new ones with a number after the name."
+        alert.addButton(withTitle: "Keep Both")
+        alert.addButton(withTitle: "Replace").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .keepBoth
+        case .alertSecondButtonReturn: return .replace
+        default: return nil
+        }
+    }
+
     func exportAll() { export(exportableScans.map(\.id)) }
 
     func export(_ ids: [UUID]) {
@@ -475,28 +492,25 @@ final class AppModel: ObservableObject {
         let ext = options.format.fileExtension
         let outputFolder = self.outputFolder
         let nextToScans = settings.exportNextToScans
-        var usedNames = Set<String>()
-        var work: [(UUID, ScanSource, URL, [PhotoExportRequest])] = []
-        for scan in jobs {
-            let folder = (nextToScans || outputFolder == nil) ? scan.url.deletingLastPathComponent() : outputFolder!
-            let photos = scan.includedPhotos
-            var requests: [PhotoExportRequest] = []
-            for (n, p) in photos.enumerated() {
-                let base = photos.count == 1 ? scan.name : String(format: "%@_%02d", scan.name, n + 1)
-                var name = base
-                var k = 2
-                // Never write over the scan itself, or another photo in this export.
-                func path(_ candidate: String) -> String {
-                    folder.appendingPathComponent(candidate).appendingPathExtension(ext).path.lowercased()
-                }
-                while usedNames.contains(path(name)) || path(name) == scan.url.path.lowercased() {
-                    name = "\(base) (\(k))"
-                    k += 1
-                }
-                usedNames.insert(path(name))
-                requests.append(PhotoExportRequest(quad: p.quad, quarterTurns: p.quarterTurns, baseName: name))
+        func plan(_ existing: ExportNames.Existing) -> (work: [(UUID, ScanSource, URL, [PhotoExportRequest])], replaced: [URL]) {
+            var names = ExportNames(fileExtension: ext, existing: existing)
+            let work = jobs.map { scan in
+                let folder = (nextToScans || outputFolder == nil) ? scan.url.deletingLastPathComponent() : outputFolder!
+                let photos = scan.includedPhotos
+                let given = names.names(scan: scan.name, scanFile: scan.url, photos: photos.count, folder: folder)
+                return (scan.id, scan.source, folder, zip(photos, given).map { p, name in
+                    PhotoExportRequest(quad: p.quad, quarterTurns: p.quarterTurns, baseName: name)
+                })
             }
-            work.append((scan.id, scan.source, folder, requests))
+            return (work, names.replaced)
+        }
+        var (work, replaced) = plan(.replace)
+        if !replaced.isEmpty {
+            switch askAboutReplacing(replaced) {
+            case .replace: break
+            case .keepBoth: work = plan(.keepBoth).work
+            case nil: return
+            }
         }
 
         exportProgress = 0
