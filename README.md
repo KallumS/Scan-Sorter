@@ -64,7 +64,7 @@ You can also open `Package.swift` in Xcode and press Run.
 3. **Export**: click **Choose Folder…**, then **Export All Photos** (⌘E).
    Files are named after the scan: `Scan 12_01.jpg`, `Scan 12_02.jpg`, …
    (a scan with only one photo keeps the scan's name; a PDF's pages give `Album page 3_01.jpg`).
-   Exporting again writes over files of the same name.
+   If photos of the same names are already there, Scan Sorter asks: **Keep Both** (the new ones get a number), **Replace** or **Cancel**.
 
 **View → Text Size** makes everything bigger, up to 200% (⌘= and ⌘-, ⌘0 for 100%).
 

@@ -20,6 +20,7 @@ the words or how the docs are kept, do what Good Idea does.
 | `Sources/ScanSorterCore/ImageSupport.swift` | Reading (ImageIO, PDF pages at native resolution), rendering, writing every format; `PhotoExtractor` cuts a photo out with Core Image. |
 | `Sources/ScanSorterCore/OrientationDetector.swift` | Vision: faces, then bodies, then text, in each of four turns. |
 | `Sources/ScanSorterCore/ScanProcessor.swift` | Analyse a scan; export its photos. `ProcessingOptions`. |
+| `Sources/ScanSorterCore/ExportNames.swift` | What exported photos are called, and which files already there they'd write over. |
 | `Sources/ScanSorterCore/HousePalette.swift` | The house colours as data, so tests can hold their rules. |
 | `Sources/ScanSorter/` | The window. `Theme.swift` (colours, fonts, `Px`, `HouseButtonStyle`, `HouseCheckboxStyle`, `ChoiceRow`, `FlowRow`), `AppModel.swift` (state, the queue, messages with Undo, export), the views. |
 | `docs/COLOUR.md` | The colour scheme and where each colour goes. Kept by hand. |
